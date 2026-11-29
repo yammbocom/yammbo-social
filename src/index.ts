@@ -283,11 +283,13 @@ async function metaDelete(env: Env, id: string): Promise<void> {
   if (!resp.ok || j.error) throw new Error('Meta delete error: ' + JSON.stringify(j.error || j).slice(0, 200));
 }
 
-async function igPublish(env: Env, imageUrl: string, caption: string, isStory: boolean, alt = ''): Promise<string> {
+async function igPublish(env: Env, imageUrl: string, caption: string, isStory: boolean, alt = '', storyTags: string[] = []): Promise<string> {
   const params: Record<string, string> = { image_url: imageUrl };
   if (!isStory) params.caption = caption;
   if (!isStory && alt) params.alt_text = alt;   // IG: images only, not stories
   if (isStory) params.media_type = 'STORIES';
+  // story mentions without a visible sticker (Graph API, since 2025-07): no x/y, public accounts only
+  if (isStory && storyTags.length) params.user_tags = JSON.stringify(storyTags.map((username) => ({ username })));
   const container = await metaPost(env, `${env.IG_BUSINESS_ID}/media`, params);
   // poll container status until FINISHED (max ~40s)
   for (let i = 0; i < 10; i++) {
@@ -555,13 +557,16 @@ export default {
       const missing = urls.map((_, i) => i + 1).filter((k) => !have.has(`post-${b.id}-${k}.jpg`));
       // alt text per image (IG feed + carousel slides; Meta caps it at 1000 chars)
       const alts: string[] = Array.isArray(b.alts) ? b.alts.slice(0, n).map((a: unknown) => String(a ?? '').slice(0, 1000)) : [];
-      const out: any = { id: b.id, kind: b.kind, net: b.net, dry, urls, alts: alts.length };
+      // user_tags: IG story only — usernames mentioned without a sticker (the person gets a reshare notification)
+      const tags: string[] = Array.isArray(b.user_tags) ? b.user_tags.map((t: unknown) => String(t ?? '').replace(/^@/, '')) : [];
+      if (tags.length && (b.kind !== 'story' || b.net !== 'ig' || tags.length > 5 || !tags.every((t) => /^[A-Za-z0-9._]{1,30}$/.test(t)))) return j({ error: 'user_tags: ig story only, up to 5 valid usernames' }, 400);
+      const out: any = { id: b.id, kind: b.kind, net: b.net, dry, urls, alts: alts.length, user_tags: tags };
       if (missing.length) return j({ ...out, error: 'images not uploaded', missing }, 400);
       if (dry) return j(out);
       await env.SOCIAL_TMP.put(marker, new Date().toISOString());   // before posting: a retry must not double-post
       try {
         if (b.net === 'ig') {
-          const mid = b.kind === 'carousel' ? await igCarousel(env, urls, b.caption, alts) : await igPublish(env, urls[0], b.caption || '', b.kind === 'story', alts[0] || '');
+          const mid = b.kind === 'carousel' ? await igCarousel(env, urls, b.caption, alts) : await igPublish(env, urls[0], b.caption || '', b.kind === 'story', alts[0] || '', tags);
           out.ig = { id: mid, permalink: b.kind === 'story' ? null : await igPermalink(env, mid) };
         } else if (b.kind === 'story') {
           await fbStory(env, urls[0]); out.fb = 'story ok';
