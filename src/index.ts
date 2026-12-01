@@ -363,9 +363,10 @@ async function igReel(env: Env, id: string, videoUrl: string, coverUrl: string |
   for (let i = 0; i < polls; i++) {
     st = await fetch(`${GRAPH}/${container}?fields=status_code,status`, { headers: { authorization: `Bearer ${env.META_PAGE_TOKEN}` } }).then((r) => r.json());
     if (st.status_code === 'FINISHED') return { container };
-    if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED' || st.error) {
+    if (st.error) return { pending: true, container, status: 'poll error' };   // transient Graph error: keep the container, try again next call
+    if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED') {
       await env.SOCIAL_TMP.delete(key);   // a new call starts over with a fresh container
-      throw new Error('IG reel container ' + (st.status_code || 'error') + ': ' + JSON.stringify(st.status || st.error || st).slice(0, 250));
+      throw new Error('IG reel container ' + (st.status_code || 'error') + ': ' + JSON.stringify(st.status || st).slice(0, 250));
     }
     await sleep(5000);
   }
@@ -585,14 +586,14 @@ export default {
     //   kind  carousel (n=2..10) | single (n=1) | story (n=1) | reel (n=1 cover, + PUT /post-video)
     //   net   ig | fb — one network per call, each with its own published/<id>-<net> marker.
     // cancelled/<id> (from /cancel-ad, same signed link as the ads) refuses both networks.
-    // Reels: PUT /post-video?id= with the raw MP4 (cover = post-image n=1). ≤100 MB: the Worker body cap.
+    // Reels: PUT /post-video?id= with the raw MP4 (cover = post-image n=1). ≤50 MB: buffered in the Worker's ~128 MB memory.
     if (req.method === 'PUT' && seg === 'post-video') {
       if (!growthAuthed(req, env)) return new Response('forbidden', { status: 403 });
       const id = url.searchParams.get('id') || '';
       if (!/^[\w-]{6,80}$/.test(id)) return new Response('bad id', { status: 400 });
       const buf = await req.arrayBuffer();
       const ftyp = new TextDecoder().decode(new Uint8Array(buf.slice(4, 8)));
-      if (buf.byteLength < 100_000 || buf.byteLength > 100_000_000 || ftyp !== 'ftyp') return new Response('expected an MP4 body', { status: 400 });
+      if (buf.byteLength < 100_000 || buf.byteLength > 50_000_000 || ftyp !== 'ftyp') return new Response('expected an MP4 body', { status: 400 });
       await env.SOCIAL_TMP.put(`post-${id}.mp4`, buf, { httpMetadata: { contentType: 'video/mp4' } });
       return new Response(JSON.stringify({ url: `${env.PUBLIC_BASE}/post-${id}.mp4`, bytes: buf.byteLength }), { headers: { 'content-type': 'application/json' } });
     }
