@@ -346,6 +346,49 @@ async function igPermalink(env: Env, id: string): Promise<string | null> {
   return j.permalink || null;
 }
 
+// ───────────────────────── 7c. reels (video) ─────────────────────────
+// IG: create a REELS container, poll; video processing can outlast one call, so the container id
+// is kept in R2 (reel/<id>-ig) and the next call resumes polling. 'pending' = call again later.
+async function igReel(env: Env, id: string, videoUrl: string, coverUrl: string | null, caption: string, polls = 12):
+    Promise<{ pending: true; container: string; status?: string } | { container: string }> {
+  const key = `reel/${id}-ig`;
+  let container = await (await env.SOCIAL_TMP.get(key))?.text();
+  if (!container) {
+    const p: Record<string, string> = { media_type: 'REELS', video_url: videoUrl, caption, share_to_feed: 'true' };
+    if (coverUrl) p.cover_url = coverUrl;
+    container = (await metaPost(env, `${env.IG_BUSINESS_ID}/media`, p)).id as string;
+    await env.SOCIAL_TMP.put(key, container);
+  }
+  let st: any = {};
+  for (let i = 0; i < polls; i++) {
+    st = await fetch(`${GRAPH}/${container}?fields=status_code,status`, { headers: { authorization: `Bearer ${env.META_PAGE_TOKEN}` } }).then((r) => r.json());
+    if (st.status_code === 'FINISHED') return { container };
+    if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED' || st.error) {
+      await env.SOCIAL_TMP.delete(key);   // a new call starts over with a fresh container
+      throw new Error('IG reel container ' + (st.status_code || 'error') + ': ' + JSON.stringify(st.status || st.error || st).slice(0, 250));
+    }
+    await sleep(5000);
+  }
+  return { pending: true, container, status: st.status_code };
+}
+// FB Page Reel (Reels Publishing API): start -> hosted upload (rupload, file_url) -> finish PUBLISHED.
+// Meta processes it after 'finish'; the status is read back once, informative only.
+async function fbReelStart(env: Env, videoUrl: string): Promise<string> {
+  const s = await metaPost(env, `${env.FB_PAGE_ID}/video_reels`, { upload_phase: 'start' });
+  const up = await fetch(`https://rupload.facebook.com/video-upload/v26.0/${s.video_id}`, {
+    method: 'POST', headers: { authorization: `OAuth ${env.META_PAGE_TOKEN}`, file_url: videoUrl },
+  });
+  const uj: any = await up.json().catch(() => ({}));
+  if (!up.ok || !uj.success) throw new Error('FB reel upload error: ' + JSON.stringify(uj.error || uj).slice(0, 250));
+  return s.video_id as string;
+}
+async function fbReelFinish(env: Env, videoId: string, description: string): Promise<any> {
+  await metaPost(env, `${env.FB_PAGE_ID}/video_reels`, { upload_phase: 'finish', video_id: videoId, video_state: 'PUBLISHED', description });
+  await sleep(8000);
+  const st: any = await fetch(`${GRAPH}/${videoId}?fields=status`, { headers: { authorization: `Bearer ${env.META_PAGE_TOKEN}` } }).then((r) => r.json()).catch(() => ({}));
+  return st.status || null;
+}
+
 // ───────────────────────── 8. telegram mirror ─────────────────────────
 async function tgPhoto(env: Env, imageUrl: string, caption: string): Promise<void> {
   await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, {
@@ -421,11 +464,24 @@ export default {
     const seg = url.pathname.replace(/^\/+/, '');
 
     // Serve temp images from R2 so Meta can fetch them.
-    if (req.method === 'GET' && seg.startsWith('t/')) {
+    // Range + HEAD: Meta's video fetcher (Reels) may ask for byte ranges.
+    if ((req.method === 'GET' || req.method === 'HEAD') && seg.startsWith('t/')) {
       const key = seg.slice(2);
-      const obj = await env.SOCIAL_TMP.get(key);
+      const ranged = req.method === 'GET' && req.headers.has('range');
+      const obj = ranged ? await env.SOCIAL_TMP.get(key, { range: req.headers }).catch(() => null) : req.method === 'HEAD' ? await env.SOCIAL_TMP.head(key) : await env.SOCIAL_TMP.get(key);
       if (!obj) return new Response('not found', { status: 404 });
-      return new Response(obj.body, { headers: { 'content-type': obj.httpMetadata?.contentType || 'image/png', 'cache-control': 'public, max-age=86400' } });
+      const h = new Headers({ 'content-type': obj.httpMetadata?.contentType || 'image/png', 'cache-control': 'public, max-age=86400', 'accept-ranges': 'bytes' });
+      const body = 'body' in obj ? (obj as R2ObjectBody).body : null;
+      const r = (obj as any).range as { offset?: number; length?: number; suffix?: number } | undefined;
+      if (ranged && r && body) {
+        const start = r.suffix !== undefined ? obj.size - r.suffix : r.offset ?? 0;
+        const len = r.suffix !== undefined ? r.suffix : r.length ?? obj.size - start;
+        h.set('content-range', `bytes ${start}-${start + len - 1}/${obj.size}`);
+        h.set('content-length', String(len));
+        return new Response(body, { status: 206, headers: h });
+      }
+      h.set('content-length', String(obj.size));
+      return new Response(body, { headers: h });
     }
     if (req.method === 'GET' && seg === '') return new Response('yammbo-social ok', { status: 200 });
 
@@ -526,9 +582,20 @@ export default {
     // Growth studio posts (x-run-key auth). Two steps keep each call small (body size,
     // 50-subrequest cap): 1) PUT /post-image?id=&n= with the raw JPEG of slide n;
     // 2) POST /publish-post?mode=dry|real {id, kind, n, caption, net}.
-    //   kind  carousel (n=2..10) | single (n=1) | story (n=1)
+    //   kind  carousel (n=2..10) | single (n=1) | story (n=1) | reel (n=1 cover, + PUT /post-video)
     //   net   ig | fb — one network per call, each with its own published/<id>-<net> marker.
     // cancelled/<id> (from /cancel-ad, same signed link as the ads) refuses both networks.
+    // Reels: PUT /post-video?id= with the raw MP4 (cover = post-image n=1). ≤100 MB: the Worker body cap.
+    if (req.method === 'PUT' && seg === 'post-video') {
+      if (!growthAuthed(req, env)) return new Response('forbidden', { status: 403 });
+      const id = url.searchParams.get('id') || '';
+      if (!/^[\w-]{6,80}$/.test(id)) return new Response('bad id', { status: 400 });
+      const buf = await req.arrayBuffer();
+      const ftyp = new TextDecoder().decode(new Uint8Array(buf.slice(4, 8)));
+      if (buf.byteLength < 100_000 || buf.byteLength > 100_000_000 || ftyp !== 'ftyp') return new Response('expected an MP4 body', { status: 400 });
+      await env.SOCIAL_TMP.put(`post-${id}.mp4`, buf, { httpMetadata: { contentType: 'video/mp4' } });
+      return new Response(JSON.stringify({ url: `${env.PUBLIC_BASE}/post-${id}.mp4`, bytes: buf.byteLength }), { headers: { 'content-type': 'application/json' } });
+    }
     if (req.method === 'PUT' && seg === 'post-image') {
       if (!growthAuthed(req, env)) return new Response('forbidden', { status: 403 });
       const id = url.searchParams.get('id') || '', n = Number(url.searchParams.get('n'));
@@ -544,7 +611,7 @@ export default {
       const b: any = await req.json().catch(() => ({}));
       const j = (o: any, status = 200) => new Response(JSON.stringify(o, null, 2), { status, headers: { 'content-type': 'application/json' } });
       const n = Number(b.n);
-      if (!b.id || !/^[\w-]{6,80}$/.test(b.id) || !['carousel', 'single', 'story'].includes(b.kind) || !['ig', 'fb'].includes(b.net)) return j({ error: 'bad id/kind/net' }, 400);
+      if (!b.id || !/^[\w-]{6,80}$/.test(b.id) || !['carousel', 'single', 'story', 'reel'].includes(b.kind) || !['ig', 'fb'].includes(b.net)) return j({ error: 'bad id/kind/net' }, 400);
       // IG carousel: each slide costs a create + a status poll; 8 keeps the worst case well under the 50-subrequest cap
       if (b.kind === 'carousel' ? !(n >= 2 && n <= (b.net === 'ig' ? 8 : 10)) : n !== 1) return j({ error: 'bad n for kind' }, 400);
       if (b.kind !== 'story' && !b.caption) return j({ error: 'missing caption' }, 400);
@@ -562,6 +629,29 @@ export default {
       if (tags.length && (b.kind !== 'story' || b.net !== 'ig' || tags.length > 5 || !tags.every((t) => /^[A-Za-z0-9._]{1,30}$/.test(t)))) return j({ error: 'user_tags: ig story only, up to 5 valid usernames' }, 400);
       const out: any = { id: b.id, kind: b.kind, net: b.net, dry, urls, alts: alts.length, user_tags: tags };
       if (missing.length) return j({ ...out, error: 'images not uploaded', missing }, 400);
+      if (b.kind === 'reel') {   // n=1 is the cover; the marker goes in right before the post goes live
+        const videoUrl = `${env.PUBLIC_BASE}/post-${b.id}.mp4`;
+        if (!(await env.SOCIAL_TMP.head(`post-${b.id}.mp4`))) return j({ ...out, error: 'video not uploaded' }, 400);
+        if (dry) return j({ ...out, video: videoUrl });
+        try {
+          if (b.net === 'ig') {
+            const r = await igReel(env, b.id, videoUrl, urls[0], b.caption);
+            if ('pending' in r) return j({ ...out, pending: true, container: r.container, status: r.status }, 202);
+            await env.SOCIAL_TMP.put(marker, new Date().toISOString());
+            const mid = (await metaPost(env, `${env.IG_BUSINESS_ID}/media_publish`, { creation_id: r.container })).id as string;
+            out.ig = { id: mid, permalink: await igPermalink(env, mid) };
+          } else {
+            const vid = await fbReelStart(env, videoUrl);
+            await env.SOCIAL_TMP.put(marker, new Date().toISOString());
+            out.fb = { id: vid, permalink: `https://www.facebook.com/reel/${vid}`, status: await fbReelFinish(env, vid, b.caption) };
+          }
+          await env.SOCIAL_TMP.put(`${marker}.json`, JSON.stringify(out));
+          return j(out);
+        } catch (e: any) {
+          out.error = String(e.message || e).slice(0, 400);   // if the marker is in, check the account before retrying by hand
+          return j(out, 500);
+        }
+      }
       if (dry) return j(out);
       await env.SOCIAL_TMP.put(marker, new Date().toISOString());   // before posting: a retry must not double-post
       try {
